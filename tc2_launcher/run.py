@@ -17,6 +17,7 @@ except ImportError:
     winreg = None
 
 import asyncio
+import uuid
 import zipfile
 from pathlib import Path
 from shutil import copytree, rmtree
@@ -755,7 +756,10 @@ async def _get_latest_release(
     return release or {}
 
 
-async def update_self() -> bool:
+async def update_self(
+    before_restart: Callable[[], Coroutine[Any, Any, dict[str, str] | None]]
+    | None = None,
+) -> bool:
     if os.name == "nt":
         asset_filter = ".exe"
     else:
@@ -812,9 +816,14 @@ async def update_self() -> bool:
                 | stat.S_IXGRP
                 | stat.S_IXOTH
             )
+        launch_env = {"PYINSTALLER_RESET_ENVIRONMENT": "1"}
+        if before_restart is not None:
+            extra_env = await before_restart()
+            if extra_env:
+                launch_env.update(extra_env)
         run_non_blocking(
             [str(download_path), "--replace", str(current_path)] + filtered_args,
-            env={"PYINSTALLER_RESET_ENVIRONMENT": "1"},
+            env=launch_env,
         )
         return True
     except Exception as e:
@@ -1223,8 +1232,8 @@ def run_non_blocking(
 
 
 _game_dir_lock = threading.RLock()
-_has_randomized_this_session = False
-_logged_defer_migration = False
+_session_fallback_game_dirs: dict[Path, Path] = {}
+_logged_defer_dirs: set[Path] = set()
 MIN_INSTALL_PATH_LENGTH = 24
 
 
@@ -1248,7 +1257,19 @@ def _dir_has_entries(path: Path) -> tuple[bool, bool]:
         return False, True
 
 
+def _is_empty_dir(path: Path) -> bool:
+    if not path.exists() or not path.is_dir() or path.is_symlink():
+        return False
+    has_entries, unreadable = _dir_has_entries(path)
+    return not has_entries and not unreadable
+
+
 def _can_write_dir(path: Path) -> bool:
+    missing_dirs: list[Path] = []
+    cur = path
+    while not cur.exists() and cur != cur.parent:
+        missing_dirs.append(cur)
+        cur = cur.parent
     try:
         path.mkdir(parents=True, exist_ok=True)
         if not path.is_dir():
@@ -1257,6 +1278,12 @@ def _can_write_dir(path: Path) -> bool:
             pass
         return True
     except OSError:
+        for created in missing_dirs:
+            try:
+                if _is_empty_dir(created):
+                    created.rmdir()
+            except OSError:
+                break
         return False
 
 
@@ -1280,22 +1307,21 @@ def _is_game_running_in_dir(directory: Path) -> bool:
 
 
 def _get_padded_game_dir(path: Path) -> Path:
-    if path.name.lower() == "games":
-        games_dir = path / "Team Comtress 2"
-        if not is_path_too_short(games_dir) and not games_dir.exists():
-            return games_dir
+    if not path.name or path.is_mount():
+        base_dir = path / "Games" / "Team Comtress 2"
+    elif path.name.lower() == "games":
+        base_dir = path / "Team Comtress 2"
+    else:
+        base_dir = path.with_name("Team Comtress 2")
 
-    base_dir = path.with_name("Team Comtress 2")
     if not is_path_too_short(base_dir) and not base_dir.exists():
         return base_dir
-
-    import uuid
 
     base_len = get_path_length(base_dir)
     suffix_len = max(4, MIN_INSTALL_PATH_LENGTH - base_len)
     while True:
         random_suffix = uuid.uuid4().hex[:suffix_len]
-        candidate = path.with_name(f"Team Comtress 2 {random_suffix}")
+        candidate = base_dir.with_name(f"{base_dir.name} {random_suffix}")
         if not candidate.exists():
             return candidate
         suffix_len = min(32, suffix_len + 1)
@@ -1308,8 +1334,6 @@ def _rename_game_dir(old_path: Path, new_path: Path) -> None:
         return
 
     if new_path.is_relative_to(old_path):
-        import uuid
-
         temp_path = old_path.parent / f"tc2_migrate_{uuid.uuid4().hex[:8]}"
         while temp_path.exists():
             temp_path = old_path.parent / f"tc2_migrate_{uuid.uuid4().hex[:8]}"
@@ -1324,17 +1348,7 @@ def _rename_game_dir(old_path: Path, new_path: Path) -> None:
                 pass
             raise
     else:
-        has_entries, unreadable = (
-            _dir_has_entries(new_path)
-            if new_path.exists() and new_path.is_dir()
-            else (False, False)
-        )
-        if (
-            new_path.exists()
-            and new_path.is_dir()
-            and not has_entries
-            and not unreadable
-        ):
+        if _is_empty_dir(new_path):
             new_path.rmdir()
         new_path.parent.mkdir(parents=True, exist_ok=True)
         old_path.rename(new_path)
@@ -1347,8 +1361,6 @@ def _copy_migrate_game_dir(old_path: Path, new_path: Path) -> None:
         return
 
     if new_path.is_relative_to(old_path):
-        import uuid
-
         temp_path = old_path.parent / f"tc2_migrate_{uuid.uuid4().hex[:8]}"
         while temp_path.exists():
             temp_path = old_path.parent / f"tc2_migrate_{uuid.uuid4().hex[:8]}"
@@ -1367,7 +1379,7 @@ def _copy_migrate_game_dir(old_path: Path, new_path: Path) -> None:
         finally:
             rmtree(temp_path, ignore_errors=True)
     else:
-        target_was_empty = not new_path.exists() or not _dir_has_entries(new_path)[0]
+        target_was_empty = not new_path.exists() or _is_empty_dir(new_path)
         try:
             new_path.mkdir(parents=True, exist_ok=True)
             copytree(old_path, new_path, dirs_exist_ok=True)
@@ -1378,169 +1390,276 @@ def _copy_migrate_game_dir(old_path: Path, new_path: Path) -> None:
         rmtree(old_path, ignore_errors=True)
 
 
-def get_game_dir(dest: Path | None = None) -> Path:
-    global _has_randomized_this_session
-    global _logged_defer_migration
+def _windows_root_dir() -> Path | None:
+    try:
+        anchor = Path.home().resolve().anchor
+    except OSError:
+        anchor = Path.home().anchor
+    return Path(anchor) if anchor else None
 
-    with _game_dir_lock:
-        default_dest = default_dest_dir()
-        default_game_dest = default_dest / "game"
-        is_default_dest = not dest or dest == default_dest
 
-        settings = read_settings(dest)
-        user_game_dir = settings.get("game_dir")
+def _dest_game_dir(dest: Path) -> Path:
+    candidate = dest / "game"
+    if os.name == "nt" and is_path_too_short(candidate):
+        candidate = dest / "Team Comtress 2"
+        if is_path_too_short(candidate):
+            candidate = dest / "Games" / "Team Comtress 2"
+    if candidate.exists() and not candidate.is_dir():
+        candidate = _get_padded_game_dir(candidate)
+    return candidate
 
-        if os.name == "nt" and not _has_randomized_this_session:
-            is_unset = not user_game_dir
-            is_default_tc2 = False
-            is_too_short = False
-            if user_game_dir:
-                try:
-                    resolved_user_dir = Path(user_game_dir).resolve()
-                    if _is_legacy_tc2_dir_name(resolved_user_dir):
-                        is_default_tc2 = True
-                    elif is_path_too_short(resolved_user_dir):
-                        is_too_short = True
-                except Exception:
-                    pass
 
-            drive = Path.home().drive
-            legacy_root_tc2 = Path(f"{drive}\\") / "tc2"
-            should_init_unset = (
-                is_unset
-                and is_default_dest
-                and (legacy_root_tc2.exists() or not default_game_dest.exists())
+def _default_fallback_dir(dest: Path, is_default_dest: bool) -> Path:
+    dest_game = dest / "game"
+    if os.name == "nt" and is_default_dest and not dest_game.is_dir():
+        root = _windows_root_dir()
+        if root is not None:
+            win_default = root / "Games" / "Team Comtress 2"
+            if _can_write_dir(win_default):
+                return win_default
+    fallback = _dest_game_dir(dest)
+    try:
+        fallback.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        logger.error(f"Failed to create game directory '{fallback}': {e}")
+    return fallback
+
+
+def _writable_copy_fallback(dest: Path, is_default_dest: bool) -> Path:
+    dest_game = dest / "game"
+    if os.name == "nt" and is_default_dest and not dest_game.is_dir():
+        root = _windows_root_dir()
+        if root is not None:
+            win_default = root / "Games" / "Team Comtress 2"
+            if win_default.exists() and not _is_empty_dir(win_default):
+                win_default = _get_padded_game_dir(win_default)
+            if _can_write_dir(win_default):
+                return win_default
+    target = _dest_game_dir(dest)
+    if target.exists() and not _is_empty_dir(target):
+        target = _get_padded_game_dir(target)
+    return target
+
+
+def _migration_target_for_dir(old_path: Path) -> Path:
+    if not old_path.name or old_path.is_mount():
+        return old_path / "Games" / "Team Comtress 2"
+    if old_path.name.lower() == "games":
+        return old_path / "Team Comtress 2"
+    target = old_path.parent / "Team Comtress 2"
+    if is_path_too_short(target):
+        target = old_path.parent / "Games" / "Team Comtress 2"
+    return target
+
+
+def _looks_like_tc2_dir(path: Path) -> bool:
+    return (
+        (path / _get_game_exe_name()).exists()
+        or (path / "tc2").is_dir()
+        or (path / "bin").is_dir()
+    )
+
+
+def _persist_game_dir(dest: Path, settings: dict, game_dir: Path) -> None:
+    settings["game_dir"] = str(game_dir)
+    try:
+        write_settings(dest, settings)
+        _session_fallback_game_dirs.pop(dest, None)
+    except Exception as e:
+        logger.error(f"Failed to write settings with migrated game directory: {e}")
+        _session_fallback_game_dirs[dest] = game_dir
+
+
+def _migrate_windows_game_dir(
+    old_path: Path,
+    new_path: Path,
+    dest: Path,
+    is_default_dest: bool,
+) -> tuple[Path, bool, bool]:
+    if old_path.exists() and old_path.is_dir() and not old_path.is_mount():
+        old_has_entries, old_unreadable = _dir_has_entries(old_path)
+        if not old_has_entries and not old_unreadable:
+            try:
+                old_path.rmdir()
+            except OSError:
+                pass
+            if new_path.exists() and not new_path.is_dir():
+                new_path = _get_padded_game_dir(new_path)
+            if _can_write_dir(new_path):
+                return new_path, True, False
+            return _default_fallback_dir(dest, is_default_dest), True, False
+
+        if new_path.is_relative_to(old_path) and not _looks_like_tc2_dir(old_path):
+            if new_path.exists() and not new_path.is_dir():
+                new_path = _get_padded_game_dir(new_path)
+            if _can_write_dir(new_path):
+                return new_path, True, False
+            return _default_fallback_dir(dest, is_default_dest), True, False
+
+        if _is_game_running_in_dir(old_path):
+            if old_path not in _logged_defer_dirs:
+                logger.info(
+                    f"Deferring game directory migration while game is running in {old_path}"
+                )
+                _logged_defer_dirs.add(old_path)
+            return old_path, False, False
+
+        if new_path.is_relative_to(old_path):
+            if new_path.exists():
+                new_path = _get_padded_game_dir(new_path)
+        elif new_path.exists() and not _is_empty_dir(new_path):
+            new_path = _get_padded_game_dir(new_path)
+
+        try:
+            _rename_game_dir(old_path, new_path)
+            logger.info(
+                f"Renamed default game directory from {old_path} to {new_path}"
+            )
+            _logged_defer_dirs.discard(old_path)
+            return new_path, True, False
+        except Exception as rename_err:
+            copy_target = new_path
+            if copy_target.is_relative_to(old_path):
+                copy_target = _get_padded_game_dir(old_path.parent / "Team Comtress 2")
+            if not _can_write_dir(copy_target):
+                copy_target = _writable_copy_fallback(dest, is_default_dest)
+            try:
+                _copy_migrate_game_dir(old_path, copy_target)
+                logger.info(
+                    f"Migrated default game directory from {old_path} to {copy_target}"
+                )
+                _logged_defer_dirs.discard(old_path)
+                return copy_target, True, False
+            except Exception as copy_err:
+                logger.error(
+                    f"Failed to rename default game directory from {old_path} to {new_path}: {rename_err} (copy fallback failed: {copy_err})"
+                )
+                if (
+                    not (old_path / _get_game_exe_name()).exists()
+                    and not _can_write_dir(old_path)
+                    and _can_write_dir(copy_target)
+                ):
+                    return copy_target, True, False
+                return old_path, False, True
+
+    if new_path.exists() and not new_path.is_dir():
+        new_path = _get_padded_game_dir(new_path)
+    if _can_write_dir(new_path):
+        return new_path, True, False
+    return _default_fallback_dir(dest, is_default_dest), True, False
+
+
+def _resolve_windows_game_dir(
+    dest: Path,
+    is_default_dest: bool,
+    settings: dict,
+    game_dir: Path | None,
+    has_configured_game_dir: bool,
+) -> Path | None:
+    if has_configured_game_dir:
+        if game_dir is None:
+            return None
+        if not _is_legacy_tc2_dir_name(game_dir) and not is_path_too_short(game_dir):
+            return game_dir
+        old_path = game_dir
+        target_path = _migration_target_for_dir(game_dir)
+    else:
+        dest_game = dest / "game"
+        if is_default_dest:
+            root = _windows_root_dir()
+            legacy_root_tc2 = root / "tc2" if root is not None else None
+            win_default = (
+                root / "Games" / "Team Comtress 2" if root is not None else None
             )
 
-            if should_init_unset or is_default_tc2 or is_too_short:
-                if is_unset:
-                    old_path = legacy_root_tc2
-                    new_path = Path(f"{drive}\\") / "Games" / "Team Comtress 2"
-                else:
-                    old_path = Path(user_game_dir).resolve()
-                    new_path = old_path.parent / "Team Comtress 2"
-                    if is_path_too_short(new_path):
-                        new_path = old_path.parent / "Games" / "Team Comtress 2"
-
-                rename_succeeded = False
-                deferred = False
-
-                if old_path.exists() and old_path.is_dir() and not old_path.is_mount():
-                    old_has_entries, old_unreadable = _dir_has_entries(old_path)
-                    if not old_has_entries:
-                        if not old_unreadable:
-                            try:
-                                old_path.rmdir()
-                            except OSError:
-                                pass
-                        if not _can_write_dir(new_path):
-                            new_path = default_game_dest
-                        rename_succeeded = True
-                    elif _is_game_running_in_dir(old_path):
-                        if not _logged_defer_migration:
-                            logger.info(
-                                f"Deferring game directory migration while game is running in {old_path}"
-                            )
-                            _logged_defer_migration = True
-                        deferred = True
-                        user_game_dir = str(old_path)
-                    else:
-                        if (
-                            new_path.exists()
-                            and not new_path.is_relative_to(old_path)
-                            and (not new_path.is_dir() or _dir_has_entries(new_path)[0])
-                        ):
-                            new_path = _get_padded_game_dir(new_path)
-                        try:
-                            _rename_game_dir(old_path, new_path)
-                            logger.info(
-                                f"Renamed default game directory from {old_path} to {new_path}"
-                            )
-                            rename_succeeded = True
-                        except Exception as rename_err:
-                            copy_target = new_path
-                            if copy_target.is_relative_to(old_path):
-                                copy_target = _get_padded_game_dir(old_path)
-                            target_existed = (
-                                copy_target.exists()
-                                and _dir_has_entries(copy_target)[0]
-                            )
-                            if not _can_write_dir(copy_target):
-                                if not target_existed:
-                                    rmtree(copy_target, ignore_errors=True)
-                                copy_target = default_game_dest
-                                if (
-                                    copy_target.exists()
-                                    and _dir_has_entries(copy_target)[0]
-                                ):
-                                    copy_target = _get_padded_game_dir(copy_target)
-                            try:
-                                _copy_migrate_game_dir(old_path, copy_target)
-                                new_path = copy_target
-                                logger.info(
-                                    f"Migrated default game directory from {old_path} to {new_path}"
-                                )
-                                rename_succeeded = True
-                            except Exception as copy_err:
-                                logger.error(
-                                    f"Failed to rename default game directory from {old_path} to {new_path}: {rename_err} (copy fallback failed: {copy_err})"
-                                )
-                                if (
-                                    not (old_path / _get_game_exe_name()).exists()
-                                    and not _can_write_dir(old_path)
-                                    and _can_write_dir(copy_target)
-                                ):
-                                    new_path = copy_target
-                                    rename_succeeded = True
-                else:
-                    if not _can_write_dir(new_path):
-                        new_path = default_game_dest
-                    rename_succeeded = True
-
-                if rename_succeeded:
-                    settings["game_dir"] = str(new_path)
+            has_legacy_root = False
+            if (
+                legacy_root_tc2 is not None
+                and legacy_root_tc2.is_dir()
+                and not legacy_root_tc2.is_mount()
+            ):
+                if _is_empty_dir(legacy_root_tc2):
                     try:
-                        write_settings(dest, settings)
-                    except Exception as e:
-                        logger.error(
-                            f"Failed to write settings with migrated game directory: {e}"
-                        )
-                    user_game_dir = str(new_path)
-                    _has_randomized_this_session = True
-                    _logged_defer_migration = False
-                elif not deferred:
-                    user_game_dir = str(old_path)
-                    _has_randomized_this_session = True
-            else:
-                _has_randomized_this_session = True
+                        legacy_root_tc2.rmdir()
+                    except OSError:
+                        pass
+                else:
+                    has_legacy_root = True
 
-        if user_game_dir:
+            if has_legacy_root and legacy_root_tc2 is not None:
+                old_path = legacy_root_tc2
+                target_path = win_default or _dest_game_dir(dest)
+            elif dest_game.is_dir():
+                if not is_path_too_short(dest_game):
+                    return dest_game
+                old_path = dest_game
+                target_path = win_default or _dest_game_dir(dest)
+            else:
+                chosen = _default_fallback_dir(dest, is_default_dest=True)
+                _persist_game_dir(dest, settings, chosen)
+                return chosen
+        elif dest_game.is_dir() and is_path_too_short(dest_game):
+            old_path = dest_game
+            target_path = _dest_game_dir(dest)
+        else:
+            chosen = _dest_game_dir(dest)
+            if chosen != dest_game:
+                _persist_game_dir(dest, settings, chosen)
+            return chosen
+
+    chosen, should_persist, should_cache = _migrate_windows_game_dir(
+        old_path, target_path, dest, is_default_dest
+    )
+    if should_persist:
+        _persist_game_dir(dest, settings, chosen)
+    elif should_cache:
+        _session_fallback_game_dirs[dest] = chosen
+    return chosen
+
+
+def get_game_dir(dest: Path | None = None) -> Path:
+    with _game_dir_lock:
+        default_dest = default_dest_dir().resolve()
+        dest = dest.resolve() if dest else default_dest
+        is_default_dest = dest == default_dest
+
+        cached = _session_fallback_game_dirs.get(dest)
+        if cached is not None:
             try:
-                resolved_dest = Path(user_game_dir).resolve()
-                resolved_dest.mkdir(parents=True, exist_ok=True)
+                cached.mkdir(parents=True, exist_ok=True)
+                if cached.is_dir():
+                    return cached
+            except OSError:
+                _session_fallback_game_dirs.pop(dest, None)
+
+        settings = read_settings(dest)
+        raw_game_dir = settings.get("game_dir")
+        has_configured_game_dir = isinstance(raw_game_dir, str) and bool(
+            raw_game_dir.strip()
+        )
+        game_dir: Path | None = None
+        if has_configured_game_dir:
+            try:
+                game_dir = Path(raw_game_dir).resolve()
             except Exception as e:
                 logger.error(
-                    f"Failed to use specified game directory '{user_game_dir}': {e}"
+                    f"Failed to resolve specified game directory '{raw_game_dir}': {e}"
                 )
-                resolved_dest = None
-            if resolved_dest and resolved_dest.exists() and resolved_dest.is_dir():
-                return resolved_dest
 
-        if is_default_dest:
-            if os.name == "nt" and not default_game_dest.exists():
-                drive = Path.home().drive
-                win_default = Path(f"{drive}\\") / "Games" / "Team Comtress 2"
-                if _can_write_dir(win_default):
-                    return win_default
-            default_game_dest.mkdir(parents=True, exist_ok=True)
-            return default_game_dest
+        if os.name == "nt":
+            game_dir = _resolve_windows_game_dir(
+                dest, is_default_dest, settings, game_dir, has_configured_game_dir
+            )
 
-        custom_game_dest = dest / "game"
-        if os.name == "nt" and is_path_too_short(custom_game_dest):
-            custom_game_dest = dest / "Team Comtress 2"
-            if is_path_too_short(custom_game_dest):
-                custom_game_dest = _get_padded_game_dir(custom_game_dest)
-        return custom_game_dest
+        if game_dir is not None:
+            try:
+                game_dir.mkdir(parents=True, exist_ok=True)
+                if game_dir.is_dir():
+                    return game_dir
+            except Exception as e:
+                logger.error(f"Failed to use specified game directory '{game_dir}': {e}")
+
+        return _default_fallback_dir(dest, is_default_dest)
 
 
 def _get_game_exe_name(running_process: bool = False, dedicated: bool = False) -> str:
@@ -1893,10 +2012,8 @@ def open_install_folder(dest: Path | None = None) -> None:
 
 
 def change_install_folder(new_game_dir: Path, dest: Path | None = None):
-    global _has_randomized_this_session
     with _game_dir_lock:
-        if not dest:
-            dest = default_dest_dir()
+        dest = dest.resolve() if dest else default_dest_dir().resolve()
 
         old_game_dir = get_game_dir(dest)
         new_game_dir = new_game_dir.resolve()
@@ -1921,7 +2038,6 @@ def change_install_folder(new_game_dir: Path, dest: Path | None = None):
         selected_dir = new_game_dir
         selected_was_empty = False
         was_empty_or_missing = True
-        did_randomize = False
 
         try:
             exe_name = "tc2_win64.exe" if os.name == "nt" else "tc2_linux64"
@@ -1930,12 +2046,7 @@ def change_install_folder(new_game_dir: Path, dest: Path | None = None):
             is_game_dir = False
             if not new_game_dir.is_mount() and (new_game_dir / exe_name).exists():
                 is_game_dir = True
-            elif (
-                new_game_dir.exists()
-                and new_game_dir.is_dir()
-                and not new_game_dir.is_mount()
-                and not _dir_has_entries(new_game_dir)[0]
-            ):
+            elif not new_game_dir.is_mount() and _is_empty_dir(new_game_dir):
                 selected_was_empty = True
 
             source_game_dir = new_game_dir
@@ -1943,13 +2054,12 @@ def change_install_folder(new_game_dir: Path, dest: Path | None = None):
             # if the directory is a mount point or not empty (and not already a game dir), create a subdirectory
             if new_game_dir.is_mount() or (
                 new_game_dir.exists()
-                and _dir_has_entries(new_game_dir)[0]
+                and not _is_empty_dir(new_game_dir)
                 and not is_game_dir
             ):
                 new_game_dir = new_game_dir / "Team Comtress 2"
                 if os.name == "nt" and is_path_too_short(new_game_dir):
                     new_game_dir = new_game_dir.parent / "Games" / "Team Comtress 2"
-                    did_randomize = True
                 if (new_game_dir / exe_name).exists():
                     is_game_dir = True
                     source_game_dir = new_game_dir
@@ -1959,7 +2069,6 @@ def change_install_folder(new_game_dir: Path, dest: Path | None = None):
                     new_game_dir
                 ):
                     new_game_dir = _get_padded_game_dir(new_game_dir)
-                    did_randomize = True
 
             new_game_dir = new_game_dir.resolve()
             if new_game_dir == old_game_dir:
@@ -1986,8 +2095,8 @@ def change_install_folder(new_game_dir: Path, dest: Path | None = None):
                 if not new_game_dir.exists() or not new_game_dir.is_dir():
                     raise Exception("Failed to rename directory")
             else:
-                was_empty_or_missing = (
-                    not new_game_dir.exists() or not _dir_has_entries(new_game_dir)[0]
+                was_empty_or_missing = not new_game_dir.exists() or _is_empty_dir(
+                    new_game_dir
                 )
                 if not _can_write_dir(new_game_dir):
                     raise PermissionError(f"Directory is not writable: {new_game_dir}")
@@ -2022,19 +2131,17 @@ def change_install_folder(new_game_dir: Path, dest: Path | None = None):
             except Exception:
                 pass
 
-        if did_randomize:
-            _has_randomized_this_session = True
-
+        _session_fallback_game_dirs.pop(dest, None)
         settings = read_settings(dest)
         settings["game_dir"] = str(new_game_dir)
         write_settings(dest=dest, settings=settings)
 
 
 def uninstall(reset_settings: bool, dest: Path | None = None) -> bool:
-    if not dest:
-        dest = default_dest_dir()
+    dest = dest.resolve() if dest else default_dest_dir().resolve()
 
     game_dir = get_game_dir(dest)
+    _session_fallback_game_dirs.pop(dest, None)
     if game_dir.exists() and game_dir.is_dir():
         try:
             rmtree(game_dir)

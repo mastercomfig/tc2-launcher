@@ -59,9 +59,46 @@
 <body>
     <div id="app">
         <div id="logo-container">
-            <img src="tc2.png" class="logo" />
-            <h1>Updating...</h1>
+            <img src="tc2.png" class="logo" alt="Team Comtress 2" draggable="false" />
+            <h1 id="status-text">Updating...</h1>
         </div>
     </div>
+    <script>
+        if (!window.pywebview && window.location.pathname === "/entry") {
+            let consecutiveErrors = 0;
+            const MAX_ERRORS = 100;
+
+            async function pollUpdaterStatus() {
+                try {
+                    const resp = await fetch("/api/updater_status", {
+                        method: "POST",
+                        cache: "no-store",
+                    });
+                    if (resp.ok) {
+                        consecutiveErrors = 0;
+                        const data = await resp.json();
+                        if (data.status === "ready") {
+                            window.location.replace("/entry");
+                            return;
+                        }
+                    } else {
+                        consecutiveErrors++;
+                    }
+                } catch (_err) {
+                    consecutiveErrors++;
+                }
+
+                if (consecutiveErrors >= MAX_ERRORS) {
+                    document.getElementById("status-text").innerText = "Update finished or launcher closed.";
+                    window.close();
+                    return;
+                }
+
+                setTimeout(pollUpdaterStatus, 300);
+            }
+
+            pollUpdaterStatus();
+        }
+    </script>
 </body>
 </html>

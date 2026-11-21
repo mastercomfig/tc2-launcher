@@ -2,24 +2,30 @@ import argparse
 import asyncio
 import multiprocessing
 import os
-import queue
+import re
 import sys
 import threading
 import traceback
+import urllib.parse
 from pathlib import Path
 from shutil import copyfile
 from time import sleep
-import urllib.parse
-import re
 from timeit import default_timer as timer
-from typing import Optional
+from typing import Any, Optional
 
 if os.name == "posix":
     import stat
 
 from tc2_launcher import logger
 from tc2_launcher.env import register_url_handler
-from tc2_launcher.gui import start_gui, start_gui_separate
+from tc2_launcher.gui import (
+    HANDOFF_PORT_ENV,
+    is_native_webview_supported,
+    start_fallback_updater_gui,
+    start_gui,
+    start_gui_separate,
+    stop_fallback_gui,
+)
 from tc2_launcher.run import (
     clean_self_update,
     default_dest_dir,
@@ -29,48 +35,125 @@ from tc2_launcher.run import (
     update_archive,
     update_self,
 )
-from tc2_launcher.utils import DEV_INSTANCE, VERSION_STR
+from tc2_launcher.utils import DEV_INSTANCE, VERSION_STR, init_runtime_env
 
-updater_thread_queue: Optional[queue.Queue] = None
-should_launch_updater = True
-use_updater_gui = False
-
-# clear out custom search path
-if sys.platform == "win32" and not DEV_INSTANCE:
-    import ctypes
-
-    ctypes.windll.kernel32.SetDllDirectoryW(None)
+use_updater_gui = True
 
 
-def updater_thread():
-    if not use_updater_gui:
+class _WindowsUpdater:
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._close_proc_event: Any = None
+        self._proc: Optional[multiprocessing.Process] = None
+        self._thread: Optional[threading.Thread] = None
+
+    def start(self):
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def _run(self):
+        if self._stop_event.wait(0.5):
+            return
+        with self._lock:
+            if self._stop_event.is_set():
+                return
+            p, close_event = start_gui_separate(
+                "update", frameless=True, easy_drag=True, resizable=False
+            )
+            self._proc = p
+            self._close_proc_event = close_event
+
+    def close(self):
+        self._stop_event.set()
+        thread = self._thread
+        self._thread = None
+        if thread is not None:
+            thread.join(timeout=5.0)
+
+        with self._lock:
+            proc = self._proc
+            close_event = self._close_proc_event
+            self._proc = None
+            self._close_proc_event = None
+
+        if close_event is not None:
+            close_event.set()
+
+        if proc is not None:
+            proc.join(timeout=3.0)
+            if proc.is_alive():
+                proc.terminate()
+                proc.join(timeout=1.0)
+                if proc.is_alive():
+                    proc.kill()
+                    proc.join(timeout=1.0)
+
+
+_windows_updater: Optional[_WindowsUpdater] = None
+_linux_stop_event: Optional[asyncio.Event] = None
+_linux_updater_task: Optional[asyncio.Task] = None
+
+
+async def _linux_updater_worker(stop_event: asyncio.Event):
+    try:
+        await asyncio.wait_for(stop_event.wait(), timeout=0.5)
         return
-    global updater_thread_queue
-    sleep(0.5)
-    if not should_launch_updater:
+    except asyncio.TimeoutError:
+        pass
+    if stop_event.is_set():
         return
-    p, q = start_gui_separate("update", frameless=True, easy_drag=True)
-    if p is None:
-        return
-    if updater_thread_queue:
-        q.put(updater_thread_queue.get())
-    updater_thread_queue = None
+    await start_fallback_updater_gui()
 
 
 def start_updater_gui():
     if not use_updater_gui:
         return
-    global updater_thread_queue
-    updater_thread_queue = queue.Queue()
-    threading.Thread(target=updater_thread).start()
+    global _windows_updater
+    global _linux_stop_event
+    global _linux_updater_task
+
+    if is_native_webview_supported():
+        _windows_updater = _WindowsUpdater()
+        _windows_updater.start()
+    else:
+        _linux_stop_event = asyncio.Event()
+        _linux_updater_task = asyncio.create_task(
+            _linux_updater_worker(_linux_stop_event)
+        )
 
 
-def close_updater_gui():
+async def close_updater_gui(will_exit: bool = False) -> dict[str, str]:
     if not use_updater_gui:
-        return
-    global updater_thread_queue
-    if updater_thread_queue:
-        updater_thread_queue.put("close")
+        return {}
+    global _windows_updater
+    global _linux_stop_event
+    global _linux_updater_task
+
+    if is_native_webview_supported():
+        updater = _windows_updater
+        _windows_updater = None
+        if updater is not None:
+            await asyncio.to_thread(updater.close)
+        return {}
+
+    if _linux_stop_event is not None:
+        _linux_stop_event.set()
+    task = _linux_updater_task
+    _linux_updater_task = None
+    _linux_stop_event = None
+    if task is not None:
+        try:
+            await task
+        except Exception:
+            pass
+
+    if will_exit:
+        handoff_port = await stop_fallback_gui()
+        if handoff_port is not None:
+            return {HANDOFF_PORT_ENV: str(handoff_port)}
+
+    return {}
 
 
 def parse_url_handler(url: str) -> Optional[list[str]]:
@@ -120,8 +203,6 @@ def parse_url_handler(url: str) -> Optional[list[str]]:
 
 
 async def main():
-    global should_launch_updater
-
     opts_idx = (
         sys.argv.index("--opts", 1) if "--opts" in sys.argv[1:] else len(sys.argv)
     )
@@ -230,16 +311,19 @@ async def main():
             logger.error(f"Failed to apply self-update: {e}")
     elif not is_help:
         launch_gui = len(sys.argv) == 1
-        if launch_gui:
-            start_updater_gui()
-
         should_exit = False
+        cleanup_for_exit = True
+        try:
+            if launch_gui:
+                start_updater_gui()
 
-        if not DEV_INSTANCE and await update_self():
-            should_exit = True
-
-        should_launch_updater = False
-        close_updater_gui()
+            if not DEV_INSTANCE and await update_self(
+                before_restart=lambda: close_updater_gui(will_exit=True)
+            ):
+                should_exit = True
+            cleanup_for_exit = should_exit
+        finally:
+            await close_updater_gui(will_exit=cleanup_for_exit)
 
         if should_exit:
             return
@@ -394,22 +478,9 @@ async def main():
 
 
 if __name__ == "__main__":
+    init_runtime_env()
     multiprocessing.set_start_method("spawn")
     multiprocessing.freeze_support()
-    if sys.stdout is None:
-        sys.stdout = open(os.devnull, "w")
-    if sys.stderr is None:
-        sys.stderr = open(os.devnull, "w")
-    # TODO: pyinstaller workaround for XDG_DATA_DIRS until #9422 is merged
-    xdg_data_dirs = os.getenv("XDG_DATA_DIRS")
-    if xdg_data_dirs and os.pathsep not in xdg_data_dirs:
-        os.environ["XDG_DATA_DIRS"] = (
-            xdg_data_dirs
-            + os.pathsep
-            + "/usr/local/share/"
-            + os.pathsep
-            + "/usr/share/"
-        )
     try:
         asyncio.run(main())
     except Exception:

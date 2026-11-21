@@ -11,7 +11,7 @@ from _thread import interrupt_main
 from pathlib import Path
 from time import sleep
 from timeit import default_timer as timer
-from typing import Optional
+from typing import Any, Optional
 
 import webview
 
@@ -19,6 +19,7 @@ from tc2_launcher import logger
 from tc2_launcher.env import is_qt_environment
 from tc2_launcher.run import (
     change_install_folder,
+    default_dest_dir,
     get_game_dir,
     get_launch_options,
     get_prerelease,
@@ -33,7 +34,14 @@ from tc2_launcher.run import (
     wait_game_exit,
     wait_game_running,
 )
-from tc2_launcher.utils import DEV_INSTANCE, VERSION_STR
+from tc2_launcher.utils import DEV_INSTANCE, VERSION_STR, init_runtime_env
+
+HANDOFF_PORT_ENV = "TC2_HANDOFF_PORT"
+
+
+def is_native_webview_supported() -> bool:
+    return os.name == "nt"
+
 
 using_fallback = False
 
@@ -47,14 +55,18 @@ state = {
 
 
 def get_window(idx: int = 0):
-    return webview.windows[idx]
+    if len(webview.windows) > idx:
+        return webview.windows[idx]
+    return None
 
 
 eval_queue: list[str] = []
 
 
 def evaluate_js_thread(script: str):
-    get_window().evaluate_js(script)
+    window = get_window()
+    if window:
+        window.evaluate_js(script)
 
 
 def send_eval(script: str):
@@ -103,7 +115,9 @@ class Api:
             state["opts"] = opts_str
             send_eval("requestStateUpdate();")
         else:
-            get_window().state.opts = opts_str
+            window = get_window()
+            if window:
+                window.state.opts = opts_str
 
     def set_prerelease(self, prerelease: str):
         if isinstance(prerelease, str):
@@ -114,7 +128,9 @@ class Api:
             state["branch"] = prerelease
             send_eval("requestStateUpdate();")
         else:
-            get_window().state.branch = prerelease
+            window = get_window()
+            if window:
+                window.state.branch = prerelease
 
     async def check_for_updates_async(self):
         try:
@@ -146,7 +162,10 @@ class Api:
             if path is None:
                 if using_fallback:
                     return
-                result = get_window().create_file_dialog(webview.FileDialog.FOLDER)
+                window = get_window()
+                if not window:
+                    return
+                result = window.create_file_dialog(webview.FileDialog.FOLDER)
                 if not result:
                     return
                 path = result[0]
@@ -173,6 +192,8 @@ def find_available_port(max_attempts: int = 100) -> int | None:
 
 async def update_and_notify():
     try:
+        launch_state = -1
+        send_eval(f"setLaunchState({launch_state});")
         res = await update_archive()
     except Exception as e:
         logger.error(f"update_and_notify failed: {e}")
@@ -197,33 +218,11 @@ async def check_launch_game(time_limit: float = 0):
         return False
 
 
-queue_thread = None
-
-
-def check_queue():
-    global queue_thread
-    while True:
-        if sys.is_finalizing():
-            return
-        if current_queue is None:
-            sleep(1)
-            continue
-        cmd = current_queue.get()
-        if cmd == "close":
-            queue_thread = None
-            close_gui()
-            return
-
-
 has_init = False
 
 
 def on_loaded():
     global has_init
-    global queue_thread
-    if current_queue is not None and queue_thread is None:
-        queue_thread = threading.Thread(target=check_queue)
-        queue_thread.start()
     if current_entry != "index":
         return
 
@@ -236,15 +235,15 @@ def on_loaded():
     if has_init and not using_fallback:
         # if we refresh the page, we need a little kick to the state since the page reverted back to initial state
         window = get_window()
-        for k, v in window.state.items():
-            window.state.__setattr__(k, "")
-            window.state.__setattr__(k, v)
+        if window:
+            for k, v in window.state.items():
+                window.state.__setattr__(k, "")
+                window.state.__setattr__(k, v)
     has_init = True
 
 
 entry_parent = get_entrypoint()
 current_entry: str | None = None
-current_queue: Optional[multiprocessing.Queue] = None
 
 
 def close_gui():
@@ -256,13 +255,28 @@ def close_gui():
     window.destroy()
 
 
+def _start_gui_process(
+    entry_name: str = "index",
+    close_event: Optional[Any] = None,
+    **kwargs,
+):
+    init_runtime_env()
+    if close_event is not None and close_event.is_set():
+        return
+    try:
+        logger.setup_logger(default_dest_dir())
+    except Exception:
+        pass
+    asyncio.run(_start_gui_private(entry_name, close_event=close_event, **kwargs))
+
+
 def start_gui_separate(entry_name: str = "index", **kwargs):
-    q = multiprocessing.Queue()
+    close_event = multiprocessing.Event()
     p = multiprocessing.Process(
-        target=_start_gui_private, args=(entry_name, q), kwargs=kwargs
+        target=_start_gui_process, args=(entry_name, close_event), kwargs=kwargs
     )
     p.start()
-    return p, q
+    return p, close_event
 
 
 async def start_gui(entry_name: str = "index", **kwargs):
@@ -272,6 +286,10 @@ async def start_gui(entry_name: str = "index", **kwargs):
 last_eval_time = None
 
 fallback_keep_alive_thread = None
+fallback_runner: Any = None
+fallback_port: int | None = None
+fallback_opened_browser = False
+fallback_client_seen = False
 
 
 def fallback_keep_alive():
@@ -300,157 +318,296 @@ def start_fallback_keep_alive():
     fallback_keep_alive_thread.start()
 
 
-async def start_fallback_gui(entry: str, extra_options: str, branch: str):
-    global last_eval_time
-    # init state
-    state["opts"] = extra_options
-    state["branch"] = branch
-    # start a local http server and return the address
-    try:
-        import aiohttp.web
+async def _ensure_fallback_server(
+    entry_name: str, handoff_port: int | None = None
+) -> tuple[bool, bool]:
+    global using_fallback
+    global current_entry
+    global fallback_runner
+    global fallback_port
+    global fallback_opened_browser
+    global fallback_client_seen
 
-        api = Api()
+    using_fallback = True
+    current_entry = entry_name
 
-        app = aiohttp.web.Application()
+    if fallback_runner is not None:
+        if not fallback_opened_browser and fallback_port is not None:
+            address = f"http://localhost:{fallback_port}/entry"
+            try:
+                run_open(address)
+                fallback_opened_browser = True
+            except Exception as e:
+                logger.error(f"Could not open fallback GUI: {e}")
+        return True, False
 
-        app.add_routes([aiohttp.web.static("/", entry_parent)])
+    import aiohttp.typedefs
+    import aiohttp.web
 
-        async def index(r: aiohttp.web.Request):
-            return aiohttp.web.FileResponse(entry)
+    api = Api()
 
-        app.add_routes([aiohttp.web.get("/entry", index)])
+    @aiohttp.web.middleware
+    async def mark_client_seen(
+        request: aiohttp.web.Request, handler: aiohttp.typedefs.Handler
+    ):
+        global fallback_client_seen
+        fallback_client_seen = True
+        return await handler(request)
 
-        async def state_handler(r: aiohttp.web.Request):
-            update = await r.text()
-            if not update:
-                on_loaded()
-            return aiohttp.web.json_response(state)
+    app = aiohttp.web.Application(middlewares=[mark_client_seen])
 
-        app.add_routes([aiohttp.web.post("/api/state", state_handler)])
+    async def index(r: aiohttp.web.Request):
+        target_name = current_entry or "index"
+        return aiohttp.web.FileResponse(
+            entry_parent / f"{target_name}.html",
+            headers={
+                "Cache-Control": "no-store, no-cache, must-revalidate",
+                "Pragma": "no-cache",
+            },
+        )
 
-        async def eval_handler(r: aiohttp.web.Request):
-            global last_eval_time
-            last_eval_time = timer()
-            to_send = []
-            while eval_queue:
-                to_send.append(eval_queue.pop())
-            return aiohttp.web.json_response(to_send)
+    app.add_routes([aiohttp.web.get("/entry", index)])
 
-        app.add_routes([aiohttp.web.post("/api/eval", eval_handler)])
+    async def updater_status_handler(r: aiohttp.web.Request):
+        status = "ready" if current_entry == "index" else "updating"
+        headers = {"Connection": "close"} if status != "ready" else None
+        return aiohttp.web.json_response({"status": status}, headers=headers)
 
-        async def move_install_folder_handler(r: aiohttp.web.Request):
-            path = await r.text()
-            loop = asyncio.get_event_loop()
-            if path:
-                await loop.run_in_executor(None, api.move_install_folder, path)
+    app.add_routes([aiohttp.web.post("/api/updater_status", updater_status_handler)])
+
+    async def state_handler(r: aiohttp.web.Request):
+        update = await r.text()
+        if not update:
+            on_loaded()
+        return aiohttp.web.json_response(state)
+
+    app.add_routes([aiohttp.web.post("/api/state", state_handler)])
+
+    async def eval_handler(r: aiohttp.web.Request):
+        global last_eval_time
+        last_eval_time = timer()
+        to_send = []
+        while eval_queue:
+            to_send.append(eval_queue.pop())
+        return aiohttp.web.json_response(to_send)
+
+    app.add_routes([aiohttp.web.post("/api/eval", eval_handler)])
+
+    async def move_install_folder_handler(r: aiohttp.web.Request):
+        path = await r.text()
+        loop = asyncio.get_event_loop()
+        if path:
+            await loop.run_in_executor(None, api.move_install_folder, path)
+        else:
+            await loop.run_in_executor(None, api.move_install_folder)
+        return aiohttp.web.Response()
+
+    app.add_routes(
+        [aiohttp.web.post("/api/move_install_folder", move_install_folder_handler)]
+    )
+
+    async def get_install_folder_handler(r: aiohttp.web.Request):
+        path = str(get_game_dir())
+        return aiohttp.web.json_response({"path": path})
+
+    app.add_routes(
+        [aiohttp.web.post("/api/get_install_folder", get_install_folder_handler)]
+    )
+
+    class ApiCallbackHandler:
+        def __init__(self, func, param=False):
+            self.func = func
+            self.param = param
+
+        async def __call__(self, r: aiohttp.web.Request):
+            if self.param:
+                arg = await r.text()
+                if asyncio.iscoroutinefunction(self.func):
+                    await self.func(arg)
+                else:
+                    self.func(arg)
             else:
-                await loop.run_in_executor(None, api.move_install_folder)
+                if asyncio.iscoroutinefunction(self.func):
+                    await self.func()
+                else:
+                    self.func()
             return aiohttp.web.Response()
 
-        app.add_routes(
-            [aiohttp.web.post("/api/move_install_folder", move_install_folder_handler)]
-        )
+    class ApiCallbackWithParamHandler(ApiCallbackHandler):
+        def __init__(self, func):
+            super().__init__(func, param=True)
 
-        async def get_install_folder_handler(r: aiohttp.web.Request):
-            path = str(get_game_dir())
-            return aiohttp.web.json_response({"path": path})
+    app.add_routes(
+        [
+            aiohttp.web.post(
+                "/api/launch_game",
+                ApiCallbackHandler(api.launch_game_async),
+            ),
+            aiohttp.web.post(
+                "/api/set_launch_options",
+                ApiCallbackWithParamHandler(api.set_launch_options),
+            ),
+            aiohttp.web.post(
+                "/api/set_prerelease",
+                ApiCallbackWithParamHandler(api.set_prerelease),
+            ),
+            aiohttp.web.post(
+                "/api/check_for_updates",
+                ApiCallbackHandler(api.check_for_updates_async),
+            ),
+            aiohttp.web.post(
+                "/api/validate_files",
+                ApiCallbackHandler(api.validate_files_async),
+            ),
+            aiohttp.web.post(
+                "/api/open_install_folder",
+                ApiCallbackHandler(api.open_install_folder),
+            ),
+            aiohttp.web.static("/", entry_parent),
+        ]
+    )
 
-        app.add_routes(
-            [aiohttp.web.post("/api/get_install_folder", get_install_folder_handler)]
-        )
+    runner = aiohttp.web.AppRunner(app, shutdown_timeout=1.0)
+    await runner.setup()
 
-        class ApiCallbackHandler:
-            def __init__(self, func, param=False):
-                self.func = func
-                self.param = param
+    bound_port: int | None = None
+    reused_handoff = False
 
-            async def __call__(self, r: aiohttp.web.Request):
-                if self.param:
-                    arg = await r.text()
-                    if asyncio.iscoroutinefunction(self.func):
-                        await self.func(arg)
-                    else:
-                        self.func(arg)
-                else:
-                    if asyncio.iscoroutinefunction(self.func):
-                        await self.func()
-                    else:
-                        self.func()
-                return aiohttp.web.Response()
+    if handoff_port is not None:
+        site = aiohttp.web.TCPSite(
+            runner, "localhost", handoff_port, reuse_address=True
+        )
+        try:
+            await site.start()
+            bound_port = handoff_port
+            reused_handoff = True
+        except OSError:
+            try:
+                await site.stop()
+            except Exception:
+                pass
 
-        class ApiCallbackWithParamHandler(ApiCallbackHandler):
-            def __init__(self, func):
-                super().__init__(func, param=True)
+    if bound_port is None:
+        start_port = find_available_port() or DEFAULT_PORT
+        candidates = [start_port] + [
+            p for p in range(DEFAULT_PORT, DEFAULT_PORT + 100) if p != start_port
+        ]
+        for candidate in candidates:
+            site = aiohttp.web.TCPSite(
+                runner, "localhost", candidate, reuse_address=True
+            )
+            try:
+                await site.start()
+                bound_port = candidate
+                break
+            except OSError:
+                try:
+                    await site.stop()
+                except Exception:
+                    pass
 
-        app.add_routes(
-            [
-                aiohttp.web.post(
-                    "/api/launch_game",
-                    ApiCallbackHandler(api.launch_game_async),
-                )
-            ]
-        )
-        app.add_routes(
-            [
-                aiohttp.web.post(
-                    "/api/set_launch_options",
-                    ApiCallbackWithParamHandler(api.set_launch_options),
-                )
-            ]
-        )
-        app.add_routes(
-            [
-                aiohttp.web.post(
-                    "/api/set_prerelease",
-                    ApiCallbackWithParamHandler(api.set_prerelease),
-                )
-            ]
-        )
-        app.add_routes(
-            [
-                aiohttp.web.post(
-                    "/api/check_for_updates",
-                    ApiCallbackHandler(api.check_for_updates_async),
-                )
-            ]
-        )
-        app.add_routes(
-            [
-                aiohttp.web.post(
-                    "/api/validate_files",
-                    ApiCallbackHandler(api.validate_files_async),
-                )
-            ]
-        )
-        app.add_routes(
-            [
-                aiohttp.web.post(
-                    "/api/open_install_folder",
-                    ApiCallbackHandler(api.open_install_folder),
-                )
-            ]
-        )
+    if bound_port is None:
+        await runner.cleanup()
+        raise RuntimeError("Could not bind any local port for fallback GUI")
 
-        runner = aiohttp.web.AppRunner(app)
-        await runner.setup()
-        port = find_available_port() or DEFAULT_PORT
-        site = aiohttp.web.TCPSite(runner, "localhost", port)
-        await site.start()
-        address = f"http://localhost:{port}/entry"
+    fallback_runner = runner
+    fallback_port = bound_port
+    fallback_client_seen = False
+
+    address = f"http://localhost:{bound_port}/entry"
+    if reused_handoff:
+        fallback_opened_browser = True
+        logger.info(f"Fallback GUI handed off at {address}")
+    else:
         try:
             run_open(address)
+            fallback_opened_browser = True
         except Exception as e:
             logger.error(f"Could not open fallback GUI: {e}")
-            pass
         logger.info(f"Fallback GUI available at {address}")
+
+    return True, reused_handoff
+
+
+async def start_fallback_updater_gui() -> bool:
+    try:
+        ok, _ = await _ensure_fallback_server("update")
+        return ok
+    except Exception as e:
+        logger.error(f"Could not start fallback updater GUI: {e}")
+        return False
+
+
+async def stop_fallback_gui() -> int | None:
+    global fallback_runner
+    global fallback_port
+    global fallback_opened_browser
+    global fallback_client_seen
+
+    port = fallback_port if fallback_opened_browser else None
+    runner = fallback_runner
+    fallback_runner = None
+    fallback_port = None
+    fallback_opened_browser = False
+    fallback_client_seen = False
+
+    if runner is not None:
+        try:
+            await runner.cleanup()
+        except Exception as e:
+            logger.error(f"Error stopping fallback GUI: {e}")
+
+    return port
+
+
+async def start_fallback_gui(entry: str, extra_options: str, branch: str):
+    global last_eval_time
+    # init state before exposing "index" so immediate handoff requests read populated state
+    state["opts"] = extra_options
+    state["branch"] = branch
+
+    handoff_port: int | None = None
+    handoff_env = os.environ.pop(HANDOFF_PORT_ENV, None)
+    if handoff_env and handoff_env.isdigit():
+        handoff_port = int(handoff_env)
+
+    entry_name = Path(entry).stem
+    try:
+        ok, reused_handoff = await _ensure_fallback_server(
+            entry_name, handoff_port=handoff_port
+        )
+        if not ok:
+            return
+
+        last_eval_time = None
         start_fallback_keep_alive()
+
+        verify_task = None
+        if reused_handoff and fallback_port is not None:
+            address = f"http://localhost:{fallback_port}/entry"
+
+            async def _verify_handoff():
+                await asyncio.sleep(3.0)
+                if not fallback_client_seen and fallback_runner is not None:
+                    logger.info(
+                        f"Handoff tab did not reconnect, opening fallback GUI at {address}"
+                    )
+                    try:
+                        run_open(address)
+                    except Exception as e:
+                        logger.error(f"Could not open fallback GUI: {e}")
+
+            verify_task = asyncio.create_task(_verify_handoff())
+
         try:
             while True:
                 await asyncio.sleep(3600)
         except asyncio.CancelledError:
             pass
         finally:
-            await runner.cleanup()
+            if verify_task is not None:
+                verify_task.cancel()
+            await stop_fallback_gui()
         logger.info("Exiting fallback GUI")
         remaining_threads = ""
         for thread in threading.enumerate():
@@ -470,29 +627,35 @@ async def fallback_gui_main(entry: str, extra_options: str, branch: str):
 
 
 async def _start_gui_private(
-    entry_name: str = "index", queue: Optional[multiprocessing.Queue] = None, **kwargs
+    entry_name: str = "index",
+    close_event: Optional[Any] = None,
+    **kwargs,
 ):
     global current_entry
-    global current_queue
     global using_fallback
 
-    extra_options = get_launch_options()
-    extra_options_str = " ".join(extra_options)
-
-    branch = get_prerelease()
+    is_update_entry = entry_name == "update"
+    if is_update_entry:
+        extra_options_str = ""
+        branch = ""
+    else:
+        extra_options = get_launch_options()
+        extra_options_str = " ".join(extra_options)
+        branch = get_prerelease()
 
     entry = str(entry_parent / f"{entry_name}.html")
-
     current_entry = entry_name
-    current_queue = queue
 
-    supported_os = os.name == "nt"
+    if close_event is not None and close_event.is_set():
+        return
+
+    supported_os = is_native_webview_supported()
     if supported_os:
         width = 800
         height = 600
         min_size = (640, 360)
 
-        if entry_name == "update":
+        if is_update_entry:
             width = 400
             height = 533
             min_size = (400, 533)
@@ -500,7 +663,7 @@ async def _start_gui_private(
         window = webview.create_window(
             "Team Comtress Launcher",
             entry,
-            js_api=Api(),
+            js_api=None if is_update_entry else Api(),
             min_size=min_size,
             width=width,
             height=height,
@@ -529,16 +692,43 @@ async def _start_gui_private(
         subscribe_game_version_change(on_game_version_change)
 
     if window:
-        window.state.opts = extra_options_str
-        window.state.branch = branch
-        window.state.version = VERSION_STR
-        # state needs empty init
-        window.state.game_version = ""
-        window.state.game_version_digest = ""
-        window.events.loaded += on_loaded
+        if not is_update_entry:
+            window.state.opts = extra_options_str
+            window.state.branch = branch
+            window.state.version = VERSION_STR
+            # state needs empty init
+            window.state.game_version = ""
+            window.state.game_version_digest = ""
+            window.events.loaded += on_loaded
 
-        # then subscribe
-        subscribe_game_version()
+            # then subscribe
+            subscribe_game_version()
+
+        window_exited = threading.Event()
+        if close_event is not None:
+
+            def watch_close():
+                close_event.wait()
+                if not window:
+                    return
+                if window_exited.is_set():
+                    return
+                if window.events.shown.wait(0.5):
+                    try:
+                        window.hide()
+                    except Exception:
+                        pass
+                if window.events.loaded.wait(1.0):
+                    try:
+                        close_gui()
+                    except Exception:
+                        pass
+                    if not window_exited.wait(1.5):
+                        os._exit(0)
+                else:
+                    os._exit(0)
+
+            threading.Thread(target=watch_close, daemon=True).start()
 
         try:
             gui = None
@@ -549,15 +739,21 @@ async def _start_gui_private(
             webview.start(
                 icon=str(entry_parent / "favicon.ico"),
                 gui=gui,
-                debug=DEV_INSTANCE,
+                debug=DEV_INSTANCE and not is_update_entry,
                 http_port=find_available_port(),
             )
         except Exception:
             logger.error("Failed to start webview window.")
             logger.error(traceback.format_exc())
             window = None
-    else:
+        finally:
+            window_exited.set()
+    elif not is_update_entry:
         using_fallback = True
         subscribe_game_version()
+
+    if is_update_entry:
+        return
+
     if not window:
         await fallback_gui_main(entry, extra_options_str, branch)
