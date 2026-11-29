@@ -757,8 +757,9 @@ async def _get_latest_release(
 
 
 async def update_self(
-    before_restart: Callable[[], Coroutine[Any, Any, dict[str, str] | None]]
-    | None = None,
+    before_restart: (
+        Callable[[], Coroutine[Any, Any, dict[str, str] | None]] | None
+    ) = None,
 ) -> bool:
     if os.name == "nt":
         asset_filter = ".exe"
@@ -1512,9 +1513,7 @@ def _migrate_windows_game_dir(
 
         try:
             _rename_game_dir(old_path, new_path)
-            logger.info(
-                f"Renamed default game directory from {old_path} to {new_path}"
-            )
+            logger.info(f"Renamed default game directory from {old_path} to {new_path}")
             _logged_defer_dirs.discard(old_path)
             return new_path, True, False
         except Exception as rename_err:
@@ -1657,7 +1656,9 @@ def get_game_dir(dest: Path | None = None) -> Path:
                 if game_dir.is_dir():
                     return game_dir
             except Exception as e:
-                logger.error(f"Failed to use specified game directory '{game_dir}': {e}")
+                logger.error(
+                    f"Failed to use specified game directory '{game_dir}': {e}"
+                )
 
         return _default_fallback_dir(dest, is_default_dest)
 
@@ -1768,9 +1769,13 @@ def launch_game(
         ]
 
     if os.name == "nt":
-        # disable nvidia vulkan due to DXGI swapchain issue on windows drivers
-        if gpu_info and gpu_info["vendor_id"] == NVIDIA_VENDOR_ID:
+        if True:
+            # we've been seeing issues with Vulkan on Windows on even AMD cards (black loading screen that never progresses), so let's not trust it
             vk_supported = False
+        else:
+            # disable nvidia vulkan due to DXGI swapchain issue on windows drivers
+            if gpu_info and gpu_info["vendor_id"] == NVIDIA_VENDOR_ID:
+                vk_supported = False
 
     extra_options_set = set(extra_options)
     banned_opts = []
